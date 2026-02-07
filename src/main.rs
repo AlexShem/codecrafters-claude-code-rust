@@ -1,13 +1,16 @@
+mod tools;
+
+use crate::tools::{ReadTool, ToolRegistry, WriteTool};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessageArgs,
     ChatCompletionRequestMessage, ChatCompletionRequestToolMessage,
-    ChatCompletionRequestUserMessage, ChatCompletionTool, CreateChatCompletionRequestArgs,
-    CreateChatCompletionResponse, FunctionObjectArgs,
+    ChatCompletionRequestUserMessage, CreateChatCompletionRequestArgs,
+    CreateChatCompletionResponse,
 };
 use async_openai::{Client, config::OpenAIConfig};
 use clap::Parser;
 use serde_json::json;
-use std::collections::HashMap;
+use std::sync::Arc;
 use std::{env, process};
 
 #[derive(Parser)]
@@ -39,23 +42,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut messages: Vec<ChatCompletionRequestMessage> =
         ChatCompletionRequestUserMessage::from(args.prompt).into();
 
-    // Define the available tools
-    let read_tool = ChatCompletionTool {
-        function: FunctionObjectArgs::default()
-            .name("Read")
-            .description("Read and return the contents of a file")
-            .parameters(json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "The path to the file to read"
-                    }
-                },
-                "required": ["file_path"]
-            }))
-            .build()?,
-    };
+    let mut tool_registry = ToolRegistry::new();
+    tool_registry.register(Box::new(ReadTool::new()));
+    tool_registry.register(Box::new(WriteTool::new()));
+
+    // Wrap in Arc to share across tasks
+    let tool_registry = Arc::new(tool_registry);
+
+    let api_tools = tool_registry.to_api_tools();
+
+    // Extract the first (and only) tool for now
+    let read_tool = api_tools.clone();
 
     // Agent loop: continue until the model responds without tool calls
     loop {
@@ -87,13 +84,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Extract the function tool call from the enum
                 if let ChatCompletionMessageToolCalls::Function(tool_call) = tool_call_enum {
                     let name = tool_call.function.name.clone();
-                    let args = tool_call.function.arguments.clone();
+                    let args_str = tool_call.function.arguments.clone();
                     let tool_call_clone = tool_call.clone();
+                    let registry = Arc::clone(&tool_registry);
 
-                    let handle =
-                        tokio::spawn(
-                            async move { call_fn(&name, &args).await.unwrap_or_default() },
-                        );
+                    let handle = tokio::spawn(async move {
+                        // Parse arguments as JSON
+                        let args: serde_json::Value = args_str.parse().unwrap_or_default();
+
+                        // Execute the tool using the registry
+                        match registry.execute(&name, args).await {
+                            Ok(tool_result) => json!({ "file_content": tool_result.content }),
+                            Err(e) => json!({ "error": e.to_string() }),
+                        }
+                    });
                     handles.push((handle, tool_call_clone));
                 }
             }
@@ -148,27 +152,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-async fn call_fn(name: &str, args: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let mut available_functions: HashMap<&str, fn(&str) -> serde_json::Value> = HashMap::new();
-    available_functions.insert("Read", read_file);
-
-    let function_args: serde_json::Value = args.parse()?;
-
-    let file_path = function_args["file_path"].as_str().unwrap();
-    let function = available_functions.get(name).unwrap();
-    let function_response = function(file_path);
-
-    Ok(function_response)
-}
-
-fn read_file(file_path: &str) -> serde_json::Value {
-    let file_content = std::fs::read_to_string(file_path).unwrap();
-
-    let content = json!({
-        "file_content": file_content
-    });
-
-    content
 }
