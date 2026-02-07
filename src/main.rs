@@ -1,6 +1,8 @@
 use async_openai::types::chat::{
-    ChatCompletionMessageToolCalls, ChatCompletionRequestUserMessage, ChatCompletionTool,
-    CreateChatCompletionRequestArgs, CreateChatCompletionResponse, FunctionObjectArgs,
+    ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessageArgs,
+    ChatCompletionRequestMessage, ChatCompletionRequestToolMessage,
+    ChatCompletionRequestUserMessage, ChatCompletionTool, CreateChatCompletionRequestArgs,
+    CreateChatCompletionResponse, FunctionObjectArgs,
 };
 use async_openai::{Client, config::OpenAIConfig};
 use clap::Parser;
@@ -33,58 +35,116 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Client::with_config(config);
 
-    let request = CreateChatCompletionRequestArgs::default()
-        .model("anthropic/claude-haiku-4.5")
-        .messages([ChatCompletionRequestUserMessage::from(args.prompt).into()])
-        .tools(ChatCompletionTool {
-            function: FunctionObjectArgs::default()
-                .name("Read")
-                .description("Read and return the contents of a file")
-                .parameters(json!({
-                    "type": "object",
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path to the file to read"
-                        }
-                    },
-                    "required": ["file_path"]
-                }))
-                .build()?,
-        })
-        .build()?;
+    // Initialize the conversation with the user's prompt
+    let mut messages: Vec<ChatCompletionRequestMessage> =
+        ChatCompletionRequestUserMessage::from(args.prompt).into();
 
-    let response: CreateChatCompletionResponse = client.chat().create(request).await?;
+    // Define the available tools
+    let read_tool = ChatCompletionTool {
+        function: FunctionObjectArgs::default()
+            .name("Read")
+            .description("Read and return the contents of a file")
+            .parameters(json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "The path to the file to read"
+                    }
+                },
+                "required": ["file_path"]
+            }))
+            .build()?,
+    };
 
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
-    // eprintln!("Logs from your program will appear here!");
+    // Agent loop: continue until the model responds without tool calls
+    loop {
+        // Create the request with current messages and tools
+        let request = CreateChatCompletionRequestArgs::default()
+            .model("anthropic/claude-haiku-4.5")
+            .messages(messages.clone())
+            .tools(read_tool.clone())
+            .build()?;
 
-    let response_message = response
-        .choices
-        .first()
-        .ok_or("No choices")?
-        .message
-        .clone();
+        let response: CreateChatCompletionResponse = client.chat().create(request).await?;
 
-    // Handle two cases: tool calls or text response
-    if let Some(tool_calls) = response_message.tool_calls {
-        // Case 1: Model decided to call a tool
-        // For this stage, we only handle the first tool call
-        if let Some(ChatCompletionMessageToolCalls::Function(tool_call)) = tool_calls.first() {
-            let function_name = &tool_call.function.name;
-            let arguments = &tool_call.function.arguments;
+        // You can use print statements as follows for debugging, they'll be visible when running tests.
+        // eprintln!("Logs from your program will appear here!");
 
-            // Execute the tool and print the result
-            let result = call_fn(function_name, arguments).await?;
+        let response_message = response
+            .choices
+            .first()
+            .ok_or("No choices")?
+            .message
+            .clone();
 
-            // For the Read tool, extract and print the file content
-            if let Some(file_content) = result.get("file_content").and_then(|v| v.as_str()) {
-                println!("{}", file_content);
+        // Check if the model wants to use tools
+        if let Some(tool_calls) = response_message.tool_calls.clone() {
+            // Model decided to call tools - execute them
+            let mut handles = Vec::new();
+
+            for tool_call_enum in tool_calls {
+                // Extract the function tool call from the enum
+                if let ChatCompletionMessageToolCalls::Function(tool_call) = tool_call_enum {
+                    let name = tool_call.function.name.clone();
+                    let args = tool_call.function.arguments.clone();
+                    let tool_call_clone = tool_call.clone();
+
+                    let handle =
+                        tokio::spawn(
+                            async move { call_fn(&name, &args).await.unwrap_or_default() },
+                        );
+                    handles.push((handle, tool_call_clone));
+                }
             }
+
+            // Collect all tool execution results
+            let mut function_responses = Vec::new();
+
+            for (handle, tool_call_clone) in handles {
+                if let Ok(response_content) = handle.await {
+                    function_responses.push((tool_call_clone, response_content));
+                }
+            }
+
+            // Convert tool calls back to the enum format
+            let tool_calls_for_message: Vec<ChatCompletionMessageToolCalls> = function_responses
+                .iter()
+                .map(|(tool_call, _response_content)| {
+                    ChatCompletionMessageToolCalls::Function(tool_call.clone())
+                })
+                .collect();
+
+            // Add the assistant's message with tool calls to the conversation
+            let assistant_message: ChatCompletionRequestMessage =
+                ChatCompletionRequestAssistantMessageArgs::default()
+                    .tool_calls(tool_calls_for_message)
+                    .build()?
+                    .into();
+
+            messages.push(assistant_message);
+
+            // Add each tool result to the conversation
+            let tool_messages: Vec<ChatCompletionRequestMessage> = function_responses
+                .iter()
+                .map(|(tool_call, response_content)| {
+                    ChatCompletionRequestMessage::Tool(ChatCompletionRequestToolMessage {
+                        content: response_content.to_string().into(),
+                        tool_call_id: tool_call.id.clone(),
+                    })
+                })
+                .collect();
+
+            messages.extend(tool_messages);
+
+            // Continue the loop to get the next response from the model
+        } else {
+            // No tool calls - the model has finished, print the final response
+            if let Some(content) = response_message.content {
+                println!("{}", content);
+            }
+            break;
         }
-    } else if let Some(content) = response_message.content {
-        // Case 2: Model responded with text
-        println!("{}", content);
     }
 
     Ok(())
