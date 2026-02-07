@@ -1,6 +1,6 @@
 mod tools;
 
-use crate::tools::{ReadTool, ToolRegistry, WriteTool};
+use crate::tools::{BashTool, ReadTool, ToolRegistry, WriteTool};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessageArgs,
     ChatCompletionRequestMessage, ChatCompletionRequestToolMessage,
@@ -45,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register(Box::new(ReadTool::new()));
     tool_registry.register(Box::new(WriteTool::new()));
+    tool_registry.register(Box::new(BashTool::new()));
 
     // Wrap in Arc to share across tasks
     let tool_registry = Arc::new(tool_registry);

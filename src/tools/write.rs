@@ -74,18 +74,6 @@ impl Tool for WriteTool {
                 )),
                 Err(e) => Err(format!("Error writing file '{}': {}", file_path, e).into()),
             }
-
-            // Read the file
-            // match fs::read_to_string(file_path).await {
-            //     Ok(content) => Ok(ToolResult::with_metadata(
-            //         content.clone(),
-            //         json!({
-            //             "file_path": file_path,
-            //             "file_size": content.len()
-            //         }),
-            //     )),
-            //     Err(e) => Err(format!("Error reading file '{}': {}", file_path, e).into()),
-            // }
         })
     }
 }

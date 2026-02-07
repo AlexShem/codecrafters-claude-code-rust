@@ -3,13 +3,15 @@ use std::error::Error;
 use std::future::Future;
 use std::pin::Pin;
 
+mod bash;
 mod read;
 mod registry;
 mod write;
 
+pub use bash::BashTool;
 pub use read::ReadTool;
-pub use write::WriteTool;
 pub use registry::ToolRegistry;
+pub use write::WriteTool;
 
 #[derive(Debug, Clone)]
 pub struct ToolResult {
